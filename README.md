@@ -1,144 +1,144 @@
-# AML Detection on IBM AMLworld: Baseline vs. Multi-GNN Replication
+# Group Robustness for AML Detection: ERM vs. GroupDRO vs. JTT vs. PGDR
 
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/hellonish/aml-multignn-replication/blob/main/AML_Baseline_and_MultiGNN_Replication.ipynb)
+[![Open In Kaggle](https://img.shields.io/badge/run%20on-Kaggle-20BEFF)](https://www.kaggle.com/)
 [![Dataset: AMLworld](https://img.shields.io/badge/dataset-IBM%20AMLworld-blue)](https://www.kaggle.com/datasets/ealtman2019/ibm-transactions-for-anti-money-laundering-aml)
-[![Paper](https://img.shields.io/badge/paper-arXiv%3A2306.11586-b31b1b)](https://arxiv.org/abs/2306.11586)
+[![Method: PGDR](https://img.shields.io/badge/method-PGDR-9b59b6)](https://github.com/hellonish/PGDR)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-Training an honest anti-money-laundering (AML) detection baseline and replicating the
-best published graph neural network result on the IBM AMLworld benchmark, as the
-detection layer for [FinTrust Sentinel](../proposals/PROJECT_PROPOSAL_FinTrust_Sentinel.md),
-an agentic risk-investigation platform.
-
-> Update the Colab badge URL after publishing this folder as a standalone GitHub repo.
+Applying group-robustness methods, including my own method **PGDR** (Persistent Gradient
+Disagreement Reweighting), to the **per-typology detection gap** in anti-money-laundering
+detection on IBM AMLworld, using a GIN edge-classifier backbone.
 
 ---
 
-## Why this problem
+## The idea in one paragraph
 
-Money laundering moves an estimated $0.8-2T per year through the financial system.
-Legacy rule-based transaction monitoring produces **85-95% false positives**, and the
-industry's response has been to layer ML on top of rules: HSBC's AI monitoring reported
-a 2-4x increase in true detections with roughly 60% fewer false positives.
+On the AMLworld benchmark, each laundering scheme is injected as one of eight **pattern
+types** (fan-out, fan-in, gather-scatter, scatter-gather, cycle, random, bipartite,
+stack). Published GNNs detect the structured patterns far better than the unstructured
+ones, roughly 75-80% recall on fan-out/fan-in versus 52-58% on random/stack. That
+disparity is a **worst-group** problem where, unusually, the group labels come free with
+the dataset. This project treats pattern type as the group and asks: **can group-robustness
+methods lift the hardest typology without sacrificing overall detection?** It compares
+four methods, one of which is my own.
 
-The core ML insight this repo demonstrates: **laundering is a network behavior, not a
-transaction property.** Fan-in, fan-out, cycles, and scatter-gather patterns are
-invisible to models that score transactions one at a time. The experiments below
-measure exactly how much topology is worth.
+## Methods compared
 
-## The dataset
-
-[IBM AMLworld](https://arxiv.org/abs/2306.16424) (NeurIPS 2023 Datasets and Benchmarks):
-synthetic banking transactions from a calibrated multi-agent world simulator, with
-complete ground-truth laundering labels including the pattern type of each scheme.
-
-| Statistic | HI-Small | LI-Small |
-|---|---:|---:|
-| Transactions | 5M | 7M |
-| Accounts | 515K | 705K |
-| Days simulated | 10 | 10 |
-| Laundering rate | 1 per 981 (~0.10%) | 1 per 1,942 (~0.05%) |
-
-HI (Higher Illicit) is the development benchmark; LI (Lower Illicit) is the harder,
-more realistic generalization test.
-
-## Models
-
-**1. Tabular baseline (this repo, trained from scratch).** XGBoost over ~15
-leakage-safe features: transaction attributes (amount, format, currency mismatch,
-cross-bank), sender behavioral history (expanding counts, prior mean amounts,
-inter-transaction gaps), and early counterparty structure (distinct receivers).
-Class imbalance handled with `scale_pos_weight`; threshold tuned on validation only.
-
-**2. Multi-PNA+EU (replication of [IBM/Multi-GNN](https://github.com/IBM/Multi-GNN)).**
-The best configuration from Egressy et al. (AAAI 2024): a PNA edge-classification GNN
-plus four adaptations, each supplying information message passing provably cannot
-compute on its own:
-
-| Adaptation | Flag | Contribution |
+| Method | Uses group labels in training? | Mechanism |
 |---|---|---|
-| Edge updates | `--emlps` | Transaction edges carry learned state (labels live on edges) |
-| Reverse message passing | `--reverse_mp` | Context flows against edge direction (largest single gain) |
-| Port numbering | `--ports` | Lets the model count distinct counterparties |
-| Ego IDs | `--ego` | Marks the subgraph's center node |
+| **ERM** | No | Average-loss baseline |
+| **GroupDRO** | Yes (oracle) | Minimizes the worst-pattern loss via exponentiated group weights |
+| **JTT** | No | Trains an ERM model, upweights the examples it misclassifies |
+| **PGDR** (mine) | No | Selects a pseudo-group by **persistent gradient disagreement** with the easy same-class gradient direction, then reweights it |
+
+**PGDR** is ported from my report ([hellonish/PGDR](https://github.com/hellonish/PGDR),
+originally on Waterbirds with a ResNet-50) to the GIN **edge-readout** layer. The readout
+gradient is `(softmax - onehot) x edge_embedding`; PGDR scores hard edges by cosine to the
+easy same-class mean readout gradient and selects the persistently-disagreeing set W*.
+The port is natural: PGDR only ever required a final linear layer and its input features,
+which the GIN readout provides. On Waterbirds PGDR reached 81.5% worst-group accuracy
+(vs. ERM 68.4, JTT 85.4, GroupDRO 83.8 oracle), with the gradient-disagreement signal
+predicting hidden minority membership at AUC 0.80. This repo tests whether that mechanism
+transfers to a second modality: financial transaction graphs.
+
+## Why this is novel
+
+No published work runs GroupDRO or JTT, let alone a new method, on AMLworld's pattern
+groups. The general graph-OOD literature ([GOOD benchmark](https://arxiv.org/abs/2206.08452))
+even finds that robustness methods often fail to beat plain ERM on graphs, so whether any
+of these help here is a genuinely open question. Whatever the result, "applied and
+compared group-robustness methods, including my own, to the per-typology gap in AML" is a
+finding nobody else has published.
 
 ## Results
 
-Published numbers are minority-class F1 (%) from the papers (mean over seeds +- std).
-Our runs are single-seed unless noted; a run inside the published band counts as a
-successful replication. **Pending entries have not been run yet; this repo reports
-only numbers actually produced.**
+Reported on the AMLworld **HI-Small** test split as **worst-pattern F1** (the minimum F1
+across the eight typologies) alongside overall minority-class F1. **Pending until the runs
+complete; this repo reports only numbers actually produced.**
 
-| Model | HI-Small (published) | HI-Small (this repo) |
-|---|---:|---:|
-| GIN | 28.70 +- 1.13 | pending |
-| RGCN | 41.78 +- 0.48 | - |
-| GIN+EU | 47.73 +- 7.86 | - |
-| PNA | 56.77 +- 2.41 | pending |
-| GFP + XGBoost | 63.23 +- 0.17 | - |
-| XGBoost, no graph features (ours) | - | pending |
-| **Multi-PNA+EU** | **68.16 +- 2.65** | **pending** |
+| Method | Overall F1 | Worst-pattern F1 | Notes |
+|---|---:|---:|---|
+| ERM (GIN baseline) | pending | pending | target overall ~28.7 |
+| JTT | pending | pending | label-free |
+| GroupDRO | pending | pending | oracle (uses pattern labels) |
+| **PGDR** (mine) | pending | pending | label-free, gradient-based |
+
+The headline chart is overall-vs-worst-pattern F1 side by side per method: does PGDR lift
+the worst pattern toward GroupDRO's oracle level while holding overall F1?
+
+## Running it for free (no Colab Pro)
+
+Each GIN run is ~9-10 hours on a Kaggle P100, so four methods do not fit one session.
+The notebook runs **one method per session**:
+
+1. Open the notebook on [Kaggle](https://www.kaggle.com), add the AMLworld dataset via
+   **+ Add Input**, and set `Runtime > GPU`.
+2. Set `METHOD = "erm"` in the config cell (Section 0).
+3. Launch with **Save & Run All (Commit)**, which executes server-side. **You can close
+   your laptop.** The result JSON persists as notebook output.
+4. Repeat for `"jtt"`, `"groupdro"`, `"pgdr"`. Section 6 reads whichever JSONs exist and
+   builds the comparison, so a partial sweep still produces a chart.
+
+Free Kaggle quota (~30 GPU-hrs/week) covers three methods per week: the full sweep is a
+**two-week, zero-dollar** effort. Trained checkpoints are small (hidden size 66) and run
+inference on a laptop afterward.
+
+```
+projects/aml-groupdro-pgdr/
+├── README.md
+└── AML_GroupRobustness_ERM_DRO_JTT_PGDR.ipynb   <- config, graph build, 4 methods, comparison
+```
 
 ## Evaluation protocol
 
-Numbers in this domain are easy to fake by accident. This repo enforces:
+- **Temporal 60/20/20 split** on transactions by timestamp (never random: leakage).
+- **Worst-pattern F1** as the robustness metric; overall minority-class F1 as the
+  utility metric. Accuracy is never used (99.9% for a constant "clean" predictor).
+- **Model selection** by best validation worst-pattern F1 (see caveat 2 below).
 
-- **Temporal 60/20/20 split** at timestamp percentiles (never random: velocity and
-  aggregate features leak future information under a random split).
-- **Minority-class F1 and PR-AUC**, never accuracy (a constant "clean" predictor
-  scores 99.9% accuracy here).
-- **Recall at fixed alert budget**: the operational metric. If a review team can
-  investigate K alerts per window, what fraction of laundering is caught?
-- **Thresholds tuned on validation only**; the test set is touched once.
+## Honest caveats
 
-## Quickstart
-
-Everything lives in one notebook, built for Google Colab (Pro recommended for the GNN):
-
-1. Open `AML_Baseline_and_MultiGNN_Replication.ipynb` in Colab.
-2. Section 0 installs pinned dependencies (`torch 2.0.1` + `torch-geometric 2.3.1`,
-   matching the IBM repo) and downloads the dataset via `kagglehub` (requires a
-   Kaggle API token).
-3. Sections 1-4 (EDA, temporal split, features, XGBoost) run in ~30 minutes on any
-   runtime.
-4. Section 5 (Multi-PNA+EU) is an overnight GPU run; checkpoints persist to Google
-   Drive so a Colab disconnect does not lose the run. Run the plain-GIN sanity check
-   first.
-
-```
-projects/aml-multignn-replication/
-├── README.md                                   <- you are here
-└── AML_Baseline_and_MultiGNN_Replication.ipynb <- setup, EDA, baseline, replication
-```
+1. These methods equalize performance across *known training groups*. They do **not** fix
+   the sim-to-real gap or truly novel typologies, and AMLworld injects patterns as clean
+   templates, so a worst-pattern gain may partly reflect the generator's structure rather
+   than real laundering (see the [AMLgentex critique](https://arxiv.org/abs/2506.13989) of
+   synthetic AML benchmarks).
+2. Model selection still uses pattern labels on the validation split, the same limitation
+   the PGDR report notes for Waterbirds. A deployment-ready version needs a label-free
+   selection criterion.
+3. The pattern-file parser is heuristic; if it cannot tag transactions it falls back to a
+   coarser clean-vs-laundering grouping, which is a weaker test of the per-typology idea.
+   Verify the tagged-edge count printed in Section 1.
 
 ## Planned experiments
 
-- [ ] XGBoost baseline (features + training + recall-at-budget analysis)
-- [ ] GIN sanity run (target: ~28.7 F1)
-- [ ] Multi-PNA+EU single seed (target band: 65.5-70.8 F1)
-- [ ] Ablation ladder: PNA -> +EU -> +reverse MP -> +ports/ego
-- [ ] LI-Small generalization + the paper's HI->LI fine-tuning transfer result
-- [ ] Novel-typology holdout (train without cycles, test on cycles)
-- [ ] Export the trained model as the `get_model_score` tool of FinTrust Sentinel
+- [ ] ERM baseline (GIN, target overall F1 ~28.7)
+- [ ] JTT
+- [ ] GroupDRO (oracle reference)
+- [ ] PGDR (my method), single seed
+- [ ] Three seeds per method for error bars (matches the PGDR report)
+- [ ] PGDR ablations ported from Waterbirds (WeakWarmup, NoPersistence) on graphs
+- [ ] Novel-typology holdout as the separate sim-to-real probe
 
 ## References
 
-1. E. Altman et al., "Realistic Synthetic Financial Transactions for Anti-Money
-   Laundering Models," NeurIPS 2023 Datasets and Benchmarks.
-   [arXiv:2306.16424](https://arxiv.org/abs/2306.16424)
-2. B. Egressy et al., "Provably Powerful Graph Neural Networks for Directed
-   Multigraphs," AAAI 2024. [arXiv:2306.11586](https://arxiv.org/abs/2306.11586)
-3. IBM Multi-GNN reference implementation (Apache-2.0):
-   [github.com/IBM/Multi-GNN](https://github.com/IBM/Multi-GNN)
-4. E. Pirmorad, "Exploring the In-Context Learning Capabilities of LLMs for Money
-   Laundering Detection in Financial Graphs," 2025.
-   [arXiv:2507.14785](https://arxiv.org/abs/2507.14785)
+1. N. Sharma, *Persistent Gradient Disagreement Reweighting: Detecting Shortcut Biases
+   Without Training Group Labels.* [github.com/hellonish/PGDR](https://github.com/hellonish/PGDR)
+2. S. Sagawa et al., *Distributionally Robust Neural Networks for Group Shifts* (GroupDRO),
+   ICLR 2020.
+3. E. Liu et al., *Just Train Twice: Improving Group Robustness without Training Group
+   Information* (JTT), ICML 2021.
+4. E. Altman et al., *Realistic Synthetic Financial Transactions for AML Models,*
+   NeurIPS 2023. [arXiv:2306.16424](https://arxiv.org/abs/2306.16424)
+5. B. Egressy et al., *Provably Powerful GNNs for Directed Multigraphs,* AAAI 2024.
+   [arXiv:2306.11586](https://arxiv.org/abs/2306.11586)
+6. S. Gui et al., *GOOD: A Graph Out-of-Distribution Benchmark,* NeurIPS 2022.
+   [arXiv:2206.08452](https://arxiv.org/abs/2206.08452)
 
 ## Disclaimer
 
-All data is synthetic (IBM AMLworld, published under a Community Data License
-Agreement). This is a research and portfolio project, not a production compliance
-system, and no real financial data is used anywhere.
+All data is synthetic (IBM AMLworld, Community Data License Agreement). This is a research
+and portfolio project, not a production compliance system.
 
 ## Author
 
