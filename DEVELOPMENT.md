@@ -1,436 +1,865 @@
-# DEVELOPMENT.md
+# AML system development plan
 
-AML detection system: a trained GIN edge-classifier wrapped in a rules layer, a scoring
-layer, and an agentic investigation layer, with an OOD evaluation harness against IBM
-AMLworld.
+This document is the implementation source of truth for the research AML system. The system
+combines deterministic rules, a causal graph model, explicit fusion, an agentic investigation
+layer, and human disposition. It is built for synthetic IBM AMLworld experiments and portfolio
+demonstration. It is not a production compliance system and does not file reports, freeze
+accounts, or determine guilt.
 
-Model provenance: `ml_rnd/Jul9_AML_ERM/01_ERM_baseline.ipynb` (ERM baseline, GIN edge
-classifier, HI-Small, seed 0).
+The runtime invariant is:
+
+```text
+canonical transactions
+      │
+      ├──> deterministic rules ───────────────┐
+      │                                       │
+      └──> causal graph snapshots -> GNN ──> model assurance
+                                              │
+rule hits + valid model scores ─────────────> fusion
+                                              │
+                                          alert store
+                                              │
+                                  agentic investigation
+                                              │
+                                     evidence package
+                                              │
+                                        human review
+```
+
+Rules and model scoring are parallel detection paths. Rules do not need model confirmation. The
+agent starts from a persisted alert and never calls the GNN synchronously.
 
 ---
 
-## 1. The ERM model
+## 1. Model provenance and current status
 
-### 1.1 What the files are
+### 1.1 July 9 research baseline
 
-`ml_rnd/Jul9_AML_ERM/ERM_results/`
+`ml_rnd/Jul9_AML_ERM/01_ERM_baseline.ipynb` and `ERM_results/` are frozen research
+provenance. `best_erm_seed0.pt` is the selected July 9 checkpoint; `state_erm_seed0.pt`
+is only a resumable epoch-76 snapshot.
 
-| File | What it is | Use it? |
-|---|---|---|
-| `best_erm_seed0.pt` | **The model.** Bare `state_dict` (`OrderedDict`), 40,992 params. Weights from the epoch with the best *validation worst-pattern F1* (epoch 63). | **Yes — this is the one you load.** |
-| `state_erm_seed0.pt` | Resume snapshot: `{model, opt, epoch, best_worst, hist, extra}`. Model weights are from epoch 76, i.e. **not** the selected model. Optimizer state + val history. | No. Training resume / plotting only. |
-| `result_erm_seed0.json` | Test metrics + 76-epoch val history. | Read-only reference. |
-| `__results___files/` | Notebook-rendered per-pattern F1 bar chart. | Ignore. |
+The baseline reports overall test F1 `0.6166` on HI-Small. Its reported worst-pattern F1
+`0.7667` is not an ordinary per-pattern F1: the calculation contains only known positive
+members of each pattern, so it is a monotonic transform of recall and contains no false
+positives. Seven patterns, not all eight declared patterns, appear in the saved result.
 
-Do not load `state_erm_seed0.pt` for inference. Its `["model"]` weights are the *last*
-epoch, not the *selected* epoch; the two differ. Model selection was by best validation
-worst-pattern F1, and that checkpoint is `best_erm_seed0.pt`.
+The July 9 checkpoint is not the intended system model because:
 
-### 1.2 Measured performance (HI-Small test split)
+- message passing and node degrees use the complete dataset, including future validation/test
+  topology and features;
+- normalization statistics and payment-format mappings were not saved;
+- payment format is encoded as an arbitrary ordinal number;
+- checkpoint selection uses validation typology labels;
+- weighted-loss softmax output is uncalibrated.
 
-| Metric | Value |
-|---|---:|
-| Overall minority-class F1 | 0.6166 |
-| Worst-pattern F1 | 0.7667 (BIPARTITE) |
+It remains a comparison baseline only.
 
-Per-pattern F1: FAN-OUT 0.906, FAN-IN 0.904, SCATTER-GATHER 0.914, CYCLE 0.802,
-RANDOM 0.897, BIPARTITE 0.767, STACK 0.777.
+### 1.2 System model training notebook
 
-Note the inversion: **overall F1 (0.617) is below every per-pattern F1.** That is not a
-bug, it is the metric definition. Per-pattern F1 is computed only over edges *within* that
-pattern group, where every true label is positive — so it collects no false positives from
-the ~99.9% clean majority. Overall F1 is computed over the whole split and does absorb
-them. Only overall F1 reflects what an alert queue will feel. Treat the per-pattern numbers
-as *relative* recall across typologies, never as absolute precision.
+`ml_rnd/Jul9_AML_ERM/02_Causal_ERM_System.ipynb` trains the intended system model from
+scratch on Kaggle. Its fixed initial contract is:
 
-### 1.3 Architecture and the exact input contract
-
-`GINEdgeClassifier`, hidden=66, 2 × `GINEConv` layers. Nodes = accounts, edges =
-transactions, task = binary classification **per edge**.
-
-Reconstructed from the state dict shapes:
-
-```
-node_emb : Linear(2  -> 66)     # node features
-edge_emb : Linear(6  -> 66)     # edge features
-convs.0/1: GINEConv(MLP(66->66->66), edge_dim=66) + BatchNorm(66)
-pre      : Linear(198 -> 66)    # 198 = 66*3 = [h_src ‖ h_dst ‖ e_edge]
-readout  : Linear(66 -> 2)      # logits: [clean, laundering]
-```
-
-**Node features (2), in order.** `[log1p(in_degree), log1p(out_degree)]` — degrees counted
-over the *whole* graph you pass in.
-
-**Edge features (6), in order.**
-
-| # | Feature |
+| Item | Initial value |
 |---|---|
-| 0 | `log1p(amount_paid)` |
-| 1 | `1.0` if `from_bank != to_bank` else `0.0` |
-| 2 | `1.0` if `currency_received != currency_paid` else `0.0` |
-| 3 | payment-format categorical code |
-| 4 | `timestamp.hour` |
-| 5 | `timestamp.dayofweek` |
+| Model | `CausalGINEdgeClassifier` |
+| Graph | Directed transaction multigraph plus explicit reverse context edges |
+| Context | 30 historical days at each cutoff |
+| Target interval | Most recent 1 day at the cutoff |
+| Splits | Chronological 60% train / 15% validation / 10% calibration / 15% test |
+| Node features | `log1p(in_degree)`, `log1p(out_degree)` |
+| Numeric edge features | standardized `log1p(amount_paid)`, bank-change, currency-change, cyclic hour, cyclic weekday, reverse-edge flag |
+| Categorical edge feature | payment-format embedding with missing and unknown tokens |
+| GNN | 2 GINE layers, hidden size 66, LayerNorm, residual averaging |
+| Loss | weighted cross-entropy on target edges; clean weight 1, laundering weight 6.275 |
+| Selection | validation average precision; typology labels are not used |
+| Calibration | temperature scaling on the later calibration split |
+| Test | evaluated only after model selection, calibration, and threshold selection |
 
-Then all six are z-normalized: `(ef - mu) / sd`.
+For a cutoff `T`, context contains transactions in `[T-30d, T]`; loss and scores apply only
+to original transactions in `(T-1d, T]`. Context-only and reverse edges affect embeddings but
+do not enter the loss directly.
 
-### 1.4 Two blockers before this model can be called from Python
+### 1.3 Required trained artifact
 
-Both are real and must be fixed before the model is trustworthy in a service. Neither is
-hard; both are silent if ignored.
+The system consumes the complete `causal_erm_v1_bundle.zip`, not a checkpoint alone. At
+minimum the extracted bundle must contain:
 
-**Blocker 1 — the normalization statistics were never saved.** `mu` and `sd` are computed
-in the notebook from the *training split only* (`ef[trm].mean(0)`, `.std(0)+1e-6`) and are
-discarded when the kernel exits. They are not in either `.pt` file. Recomputing them from
-whatever data you happen to be scoring gives a **different feature space than the one the
-weights were trained in**, and the model will silently produce garbage — no exception, just
-wrong logits. Feature 3 (the payment-format code) is worse: it comes from
-`.astype("category").cat.codes`, whose integer mapping depends on the *sorted set of
-formats present in the dataframe*. A different file, or even a filtered slice, silently
-re-indexes it.
-
-*Fix:* re-run notebook cells 8–10 once against `HI-Small_Trans.csv`, then persist
-`mu`, `sd`, and the format→code mapping to `erm_preprocessor.json`. Load that at
-inference. Everything downstream depends on this artifact existing.
-
-**Blocker 2 — this is a transductive, full-graph model, not a per-row scorer.** The forward
-pass is two-stage by construction:
-
-```python
-h, e = model.node_states(x, edge_index, edge_attr)   # message passing over the FULL graph
-logits = model.logits_batch(h, e, edge_index, idx)   # readout on a subset of edges
+```text
+model_source.py
+inference.py
+preprocessor.json
+feature_schema.json
+manifest.json
+checksums.sha256
+seed_0/best_model.pt
+seed_0/calibration.json
+seed_0/thresholds.json
+seed_0/metrics.json
 ```
 
-A node's embedding depends on its neighbors' embeddings, so `node_states` needs the graph.
-You **cannot** score one transaction in isolation and get the number the model was
-evaluated at. There is no `forward(single_transaction)`.
-
-*Consequence for the agentic system:* inference is **batch, over a graph snapshot**, not
-per-request. The realistic pattern is a scheduled scoring job that materializes the
-transaction graph for a window, runs one `node_states` pass, and writes edge scores to a
-table the agent then reads. Do not design the agent around a synchronous "score this
-transaction" call.
-
-### 1.5 Calling it
-
-Requires `torch`, `torch-geometric`, `pandas`, `numpy`. The model class is **not** packaged
-— copy `GINEdgeClassifier` out of notebook cell 12 into `aml/model.py` verbatim (it must
-match the state dict shapes exactly) and make `HIDDEN=66`, `N_LAYERS=2` module constants
-rather than globals read from a config cell.
-
-> Untested as written — `torch_geometric` is not installed in this repo yet, so the snippet
-> below is derived from the checkpoint shapes and notebook cells 10/12/14, not from an
-> executed run. Verify against a known-good slice of HI-Small before trusting it.
-
-```python
-import json, torch, numpy as np
-from torch_geometric.data import Data
-from aml.model import GINEdgeClassifier   # copied from notebook cell 12
-
-CKPT = "ml_rnd/Jul9_AML_ERM/ERM_results/best_erm_seed0.pt"
-
-model = GINEdgeClassifier(n_node_feat=2, n_edge_feat=6)
-model.load_state_dict(torch.load(CKPT, map_location="cpu", weights_only=True))
-model.eval()   # REQUIRED: BatchNorm running stats, and Dropout(0.10) in `pre`
-
-prep = json.load(open("erm_preprocessor.json"))   # see Blocker 1
-mu, sd = np.array(prep["mu"]), np.array(prep["sd"])
-
-# build_graph() must reproduce notebook cells 8-10 exactly:
-#   - node ids as f"{bank}_{acct}", edges sorted by timestamp
-#   - the 6 edge features in the documented order, using prep["fmt_codes"]
-#   - node x = [log1p(deg_in), log1p(deg_out)]
-data: Data = build_graph(df, mu, sd, prep["fmt_codes"])
-
-with torch.no_grad():
-    h, e = model.node_states(data.x, data.edge_index, data.edge_attr)
-    idx = torch.arange(data.num_edges)
-    logits = model.logits_batch(h, e, data.edge_index, idx)
-    p_laundering = torch.softmax(logits, dim=1)[:, 1]   # score per transaction
-```
-
-`p_laundering[i]` is the risk score for transaction row `i`. The notebook thresholds at
-`argmax` (equivalent to p > 0.5), but 0.5 is not a defensible operating point for a real
-alert queue — pick the threshold from the precision/recall curve at your queue capacity
-(§3.2). Chunk the readout loop if the edge count is large; `node_states` is the expensive
-part and runs once.
+The loader must verify checksums and exact agreement among `model_version`,
+`preprocessor_version`, feature order, model configuration, calibration version, and threshold
+version. A mismatch blocks model scoring; it must never be treated as a recoverable warning.
+For the initial bundle, `calibration_version` is the SHA-256 of `calibration.json` and
+`threshold_version` is the SHA-256 of `thresholds.json`; later bundles may add explicit semantic
+version fields while retaining the content hashes.
 
 ---
 
-## 2. Layer 1 — Rules (deterministic tools)
+## 2. Shared contracts
 
-Rules run **first**, on every transaction, independently of the model. They are cheap,
-auditable, and legally defensible in a way a GNN score is not. A regulator will ask why an
-account was reported; "rule R-03 fired" is an answer, "0.87" is not.
+All layers exchange typed records. Implement these first in `aml/contracts.py` and use them in
+application code, persistence adapters, API boundaries, tests, and agent tools.
 
-Each rule is a pure function `(transaction, context) -> RuleHit | None`, exposed to the
-agent as a callable tool. Deterministic, no model, no network.
+### 2.1 `TransactionRecord`
 
-| ID | Rule | Signal |
+```text
+txn_id: str                         # stable and unique
+event_time: UTC datetime
+from_bank: str
+from_account: str
+from_account_id: str                # f"{from_bank}_{from_account}"
+to_bank: str
+to_account: str
+to_account_id: str                  # f"{to_bank}_{to_account}"
+amount_received: decimal
+currency_received: str
+amount_paid: decimal
+currency_paid: str
+payment_format: str | null
+source: str
+schema_version: str
+ingested_at: UTC datetime
+```
+
+Labels such as `is_laundering` and synthetic pattern type belong in evaluation tables, never in
+the runtime transaction contract.
+
+### 2.2 `RuleHit`
+
+```text
+hit_id: str                         # deterministic hash for idempotency
+rule_id: str
+rule_version: str
+config_version: str
+severity: low | medium | high
+entity_ids: list[str]
+txn_ids: list[str]
+window_start: UTC datetime
+window_end: UTC datetime
+evidence: structured JSON
+created_at: UTC datetime
+trace_id: str
+```
+
+`evidence` stores the observed values and the threshold values in force. It must be sufficient
+to reproduce why the rule fired without rerunning an LLM.
+
+### 2.3 `ModelScore`
+
+```text
+txn_id: str
+raw_score: float                    # weighted-loss score; not a probability
+calibrated_score: float
+score_band: low | medium | high
+model_version: str
+preprocessor_version: str
+calibration_version: str            # calibration.json content hash initially
+threshold_version: str              # thresholds.json content hash initially
+graph_window_id: str
+context_start: UTC datetime
+cutoff: UTC datetime
+model_health: healthy | degraded | blocked
+created_at: UTC datetime
+trace_id: str
+```
+
+The unique persistence key is `(txn_id, model_version, graph_window_id)`. Rescoring the same
+transaction in another graph window creates another record rather than overwriting history.
+
+### 2.4 `ModelExplanation`
+
+```text
+txn_id: str
+model_version: str
+graph_window_id: str
+feature_attributions: structured JSON
+important_neighbor_txn_ids: list[str]
+method: str
+method_version: str
+limitations: list[str]
+created_at: UTC datetime
+```
+
+An attribution is supporting model information, not proof of suspicious behavior. The agent
+must retrieve the underlying transactions before making factual claims about them.
+
+### 2.5 `Alert`
+
+```text
+alert_id: str
+alert_key: str                      # deterministic de-duplication key
+priority: 1 | 2 | 3
+reason: rule_and_model | rule_only | model_only
+entity_ids: list[str]
+txn_ids: list[str]
+rule_hit_ids: list[str]
+model_score_refs: list[ModelScore reference]
+status: open | investigating | reviewed | closed
+model_only_review: bool
+created_at: UTC datetime
+updated_at: UTC datetime
+trace_id: str
+```
+
+Priority may be raised automatically when new evidence arrives. The agent cannot lower it.
+
+### 2.6 `EvidencePackage`
+
+```text
+investigation_id: str
+alert_id: str
+candidate_typologies: list[str]
+findings: list[{claim, tool_call_id, source_record_ids}]
+contradicting_evidence: list[{claim, tool_call_id, source_record_ids}]
+entities: list[str]
+transactions: list[str]
+model_context: structured JSON
+confidence: low | medium | high
+recommendation: human_review | recommend_close | escalate
+limitations: list[str]
+complete: bool
+tool_call_count: int
+started_at: UTC datetime
+completed_at: UTC datetime
+trace_id: str
+```
+
+Every factual claim requires a tool-call reference and source record IDs.
+
+---
+
+## 3. Layer 0 — ingestion and canonical storage
+
+### Input
+
+AMLworld CSV rows initially; a later adapter may accept generated or institutional records.
+
+### Processing
+
+1. Validate the expected schema and data types.
+2. Parse timestamps into UTC.
+3. Reject negative or non-finite amounts.
+4. Create stable transaction and account IDs.
+5. Preserve original currency and amount fields without lossy float conversions in storage.
+6. De-duplicate by `txn_id` idempotently.
+7. Separate runtime fields from evaluation-only labels.
+8. Quarantine invalid rows with an explicit reason.
+
+### Output and persistence
+
+- `transactions` table containing `TransactionRecord`.
+- `transaction_quarantine` table containing the original row, reason, and ingestion version.
+- `ingestion_runs` table containing source fingerprint, row counts, time range, and failures.
+
+### Failure policy
+
+Invalid rows are quarantined; they are never silently coerced or treated as clean. A schema-wide
+failure stops the ingestion run and prevents every downstream layer from using that version.
+
+### Exit tests
+
+- identical input can be ingested twice without duplicate transactions;
+- timezone, amount, identifier, and missing-format fixtures behave deterministically;
+- labels cannot appear in a runtime feature query;
+- source row counts equal accepted plus quarantined counts.
+
+---
+
+## 4. Layer 1 — historical context service
+
+The context service is the single point-in-time data boundary used by rules, graph construction,
+agent tools, and replay evaluation.
+
+### Input
+
+`entity_id`, `start`, `end`, optional transaction direction, and a caller-supplied `as_of` time.
+
+### Processing invariant
+
+No query may return a record with `event_time > as_of`. This is enforced in the data-access
+layer rather than left to each caller.
+
+### Output
+
+- account transaction history;
+- inbound/outbound aggregates;
+- distinct-counterparty counts;
+- account inactivity intervals;
+- k-hop transaction neighborhoods;
+- previously persisted alerts and dispositions.
+
+### Persistence
+
+Start with indexed canonical tables and deterministic queries. Add cached rolling aggregates only
+after correctness tests pass; cached values require `window_start`, `window_end`, and
+`computed_at` fields.
+
+### Exit tests
+
+- point-in-time tests prove that future rows never appear;
+- cached and uncached results match;
+- directed neighborhoods preserve parallel transactions;
+- every returned value includes its source transaction IDs.
+
+---
+
+## 5. Layer 2A — deterministic rules
+
+Rules run on every eligible transaction as soon as the required historical context is available.
+Each rule is a pure function:
+
+```text
+(TransactionRecord, PointInTimeContext, RuleConfig) -> RuleHit | None
+```
+
+Initial rule set:
+
+| ID | Rule | Required context |
 |---|---|---|
-| R-01 | Structuring | ≥3 transfers just under a reporting threshold (e.g. $10k) from one account in 24h |
-| R-02 | Velocity spike | Account's 24h outflow > *k*× its trailing 30d daily mean |
-| R-03 | Rapid pass-through | Funds in and out within *T* minutes, ≥90% of the amount forwarded |
-| R-04 | Fan-out | One account → ≥ *N* distinct beneficiaries in a window |
-| R-05 | Fan-in | ≥ *N* distinct originators → one account in a window |
-| R-06 | Cycle | Funds return to origin within *k* hops |
-| R-07 | Dormant reactivation | Account inactive ≥90d, then a large transfer |
-| R-08 | Cross-border + currency swap | `from_bank != to_bank` **and** `cur_recv != cur_paid` |
-| R-09 | Round-amount | Repeated exact-round amounts above a floor |
-| R-10 | Watchlist counterparty | Either side on a sanctions / PEP / internal list |
+| R-01 | Structuring | source-account transfers in rolling 24 hours |
+| R-02 | Velocity spike | 24-hour outflow and trailing 30-day daily baseline |
+| R-03 | Rapid pass-through | inbound/outbound amount and timing matches |
+| R-04 | Fan-out | distinct beneficiaries in configured window |
+| R-05 | Fan-in | distinct originators in configured window |
+| R-06 | Cycle | directed k-hop neighborhood |
+| R-07 | Dormant reactivation | last activity and amount threshold |
+| R-08 | Cross-bank currency swap | current transaction only |
+| R-09 | Repeated round amount | account history in configured window |
+| R-10 | Watchlist counterparty | versioned watchlist match result |
 
-Notes.
+### Input
 
-- R-04/R-05/R-06 restate the same graph motifs the GNN was trained on. Keep them anyway:
-  they are the fallback when the model is stale or unavailable, and their agreement or
-  disagreement with the model is itself signal (§3.3).
-- R-08 is *two of the model's six edge features*. It will correlate with the model score by
-  construction. Do not present it to a reviewer as independent corroboration.
-- Thresholds (`k`, `N`, `T`) belong in versioned config, not code. Every hit records the
-  rule ID **and the threshold values in force**, or you cannot reproduce a past alert.
+Canonical transaction, point-in-time context, and a versioned `rules.yaml`.
 
-Output: `RuleHit(rule_id, severity, entities, evidence, window)`.
+### Output
+
+Zero or more persisted `RuleHit` records plus a rule-execution audit record. A no-hit result is
+not an alert but its execution must be countable for coverage monitoring.
+
+### Pairing rule
+
+R-04, R-05, and R-06 overlap with graph structure learned by the model. R-08 overlaps with two
+model features. These agreements increase prioritization but must not be described as independent
+corroboration.
+
+### Failure policy
+
+- one rule failure does not stop unrelated rules;
+- a missing watchlist result is `unknown`, never `not matched`;
+- rule hits remain actionable when model scoring is unavailable;
+- thresholds are never hard-coded in rule functions.
+
+### Exit tests
+
+Each rule requires positive, boundary, negative, missing-context, late-arrival, and idempotency
+fixtures. Golden fixtures must show the exact serialized `RuleHit`.
 
 ---
 
-## 3. Layer 2 — Model scoring
+## 6. Layer 2B — causal graph model scoring
 
-### 3.1 Where it runs
+Model scoring is a scheduled batch job. With the initial trained model it runs once per daily
+cutoff. It is not a synchronous per-transaction endpoint.
 
-A scheduled batch job, per §1.4 Blocker 2:
+### Input
 
+- validated artifact bundle;
+- canonical transactions in `[cutoff-30d, cutoff]`;
+- target transaction IDs in `(cutoff-1d, cutoff]`;
+- model run configuration and trace ID.
+
+### Processing
+
+1. Verify bundle checksums and version compatibility.
+2. Load the fixed training preprocessor; never refit it on the scoring window.
+3. Map unseen payment formats to `__UNKNOWN__` and record their rate.
+4. Construct the directed multigraph and explicit reverse context edges.
+5. Compute node degrees from original transaction direction only.
+6. Run one full message-passing pass for the window.
+7. Read out logits only for original target transactions.
+8. Apply saved temperature calibration.
+9. Apply saved low/high thresholds.
+10. Persist one `ModelScore` per target transaction.
+
+### Output
+
+`ModelScore` records. The score table is the only model interface consumed by fusion and agent
+tools. `raw_score` must never be labeled a probability.
+
+### Idempotency
+
+The job key is `(model_version, graph_window_id)`. Re-running the same job upserts identical score
+records after checksum comparison. A different cutoff or model version creates a distinct run.
+
+### Failure policy
+
+- artifact mismatch, feature-order mismatch, or graph construction error marks the run `blocked`;
+- blocked runs write no usable model scores;
+- model failure never suppresses rules;
+- partial target coverage marks the complete run failed rather than silently omitting edges.
+
+### Exit tests
+
+- fixture inference matches the Kaggle-exported implementation within numeric tolerance;
+- no transaction after cutoff affects a score;
+- unknown payment formats do not change existing category IDs;
+- repeated execution produces the same outputs;
+- CPU and GPU scores agree within configured tolerance;
+- each target receives exactly one score for the run.
+
+---
+
+## 7. Layer 3 — model assurance
+
+This layer controls whether fusion is allowed to trust model scores.
+
+### 7.1 Calibration
+
+Temperature and thresholds come from the model bundle. Recalibration creates a new calibration
+version and requires replay evaluation before activation. Thresholds are selected against review
+capacity and are never tuned on test data.
+
+### 7.2 Drift
+
+Input distributions are compared with the training reference saved in `preprocessor.json`:
+
+- standardized amount distribution;
+- bank-change and currency-change rates;
+- time-feature distributions;
+- payment-format and unknown-format rates;
+- node/edge counts and degree distributions;
+- raw and calibrated score distributions.
+
+The drift service emits:
+
+```text
+ModelHealth(
+  model_version,
+  graph_window_id,
+  status=healthy | degraded | blocked,
+  checks,
+  breached_thresholds,
+  created_at
+)
 ```
-window of transactions -> build graph -> node_states() once
-                       -> logits_batch() chunked over all edges
-                       -> write (txn_id, p_laundering, model_version, graph_window_id)
+
+Health semantics:
+
+- `healthy`: all configured fusion behavior is enabled;
+- `degraded`: scores may enrich rule alerts, but cannot create model-only alerts;
+- `blocked`: fusion ignores scores from that graph run.
+
+Schema or version mismatch is always `blocked`. Statistical drift thresholds begin as monitored
+research configuration and must be validated before being presented as operational limits.
+
+### 7.3 Explanation
+
+Explanation is generated on demand for alerted transactions, initially using feature ablation and
+neighbor-edge ablation. It outputs `ModelExplanation`; it never changes the score or fusion result.
+
+### Exit tests
+
+- injected schema drift blocks model use;
+- injected distribution shift produces the configured health state;
+- a degraded model cannot generate a model-only alert;
+- explanations reference only edges present in the scored graph window;
+- deleting or perturbing cited features changes attribution in the expected direction on fixtures.
+
+---
+
+## 8. Layer 4 — rules/model fusion
+
+Fusion is deterministic, versioned, and side-effect free before persistence:
+
+```text
+(RuleHit list, ModelScore | None, ModelHealth, FusionConfig) -> AlertDecision
 ```
 
-The agent **reads that table**. It never invokes the model synchronously.
+Initial decision table:
 
-Persist `model_version` and `graph_window_id` on every row. A score is only interpretable
-alongside the graph it was computed on — the same transaction rescored in a wider window
-gets a different embedding, hence a different score.
+| Rule hit | Model state | Model band | Decision |
+|---|---|---|---|
+| Yes | healthy | high | priority 1, `rule_and_model` |
+| Yes | healthy | medium/low | priority 2, `rule_and_model` |
+| Yes | degraded/blocked/missing | any | priority 2, `rule_only` |
+| No | healthy | high | priority 3, `model_only` |
+| No | healthy | medium/low | no alert |
+| No | degraded/blocked/missing | any | no alert |
 
-### 3.2 Thresholding
+Rules are the record of authority for rule-created alerts; a low model score cannot cancel them.
+Model-only alerts are routed to a distinct review queue because they are both the most novel and
+the most likely to be false positives.
 
-Do not ship `p > 0.5`. Overall F1 is 0.617 (§1.2), so at the argmax operating point a
-meaningful share of flagged transactions are false positives. Choose the threshold from the
-validation precision/recall curve against the number of alerts human reviewers can actually
-clear per day. Two bands are more useful than one:
+### Event timing
 
-- `p ≥ τ_high` → auto-escalate to the agent.
-- `τ_low ≤ p < τ_high` → escalate **only** if a rule also fired.
-- `p < τ_low` → log, do not alert.
+- A rule hit invokes fusion immediately and may create a rule-only alert before the daily model
+  cutoff.
+- When a model score later arrives, fusion re-evaluates and may raise priority from 2 to 1.
+- Priority is never lowered automatically.
+- An open alert is updated idempotently through `alert_key`; duplicate alerts are not created.
+- If a priority increase happens during or after investigation, a material-update event is added
+  to the case and the existing evidence package is marked stale until reviewed.
 
-`τ_high` and `τ_low` are config, re-derived whenever the model is retrained.
+### Input and output
 
-### 3.3 Fusion with the rules layer
+Input is persisted evidence by reference. Output is an `AlertDecision`; the alert repository then
+creates or updates `Alert` and writes the complete decision trace.
 
-Combine rules and model as a small decision table, not a weighted sum — a summed score
-destroys the reason-for-alert, which is the one thing the compliance analyst needs.
+### Exit tests
 
-| Rule fired | Model score | Action |
-|---|---|---|
-| Yes | High | Escalate, priority 1 |
-| Yes | Low | Escalate, priority 2 — rules are the record of authority |
-| No | High | Escalate, priority 3 — flag as *model-only*, novel-typology candidate |
-| No | Low | No alert |
-
-The *model-only* cell is the interesting one: it is where the GNN is claiming to see
-structure no rule encodes, and it is also where a false positive is most likely. Route
-those to a dedicated review queue and use the outcomes as the retraining label source.
-
----
-
-## 4. Layer 3 — Agentic investigation
-
-The agent does **not** decide guilt and does **not** file reports. It assembles the
-evidence package a human files from. Everything below it — rules, model — is
-deterministic and logged; the agent's own reasoning is not, so it is kept out of the
-decision path.
-
-### 4.1 Trigger
-
-An alert from §3.3. Never a raw transaction.
-
-### 4.2 Tools
-
-Read-only, each returning structured data with provenance:
-
-- `get_transaction(txn_id)`, `get_account(account_id)`
-- `get_neighborhood(account_id, hops, window)` → subgraph
-- `get_rule_hits(entity_id, window)` → the `RuleHit`s from Layer 1
-- `get_model_scores(txn_ids)` → the persisted table from §3.1
-- `get_account_history(account_id, lookback)`
-- `check_watchlists(entity)`
-- `get_prior_alerts(entity_id)` → has this account been cleared before, and why?
-
-Nothing that mutates state. No "file SAR" tool, no "freeze account" tool. Those are human
-actions.
-
-### 4.3 Loop
-
-1. **Gather** — pull the alert, its rule hits, its model score, the *k*-hop neighborhood.
-2. **Hypothesize** — name the candidate typology (structuring / layering / fan-out / …),
-   drawn from the rule hits and neighborhood shape, not from a free-form guess.
-3. **Test** — call tools to confirm or kill each hypothesis. A hypothesis that no tool can
-   discriminate is dropped, not carried forward on prose.
-4. **Assemble** — narrative, entity list, transaction list, cited evidence, confidence.
-5. **Hand off** — to a human reviewer, with the tool-call trace attached.
-
-### 4.4 Non-negotiables
-
-- **Every factual claim in the narrative carries a tool-call citation.** An unsourced
-  sentence is a hallucination until proven otherwise, and an unsourced sentence in a
-  compliance file is a liability.
-- **The agent may not lower a priority.** It can escalate, gather, and recommend closure;
-  the close decision is a human's.
-- **Log the full trace** — prompt, every tool call, every result, the final package. This
-  is an audited system; "the model said so" must be reconstructible months later.
-- **Bound the loop.** Max tool calls and max wall-clock per investigation; on exhaustion,
-  hand off whatever was gathered, marked incomplete. Never silently give up.
-- **A false negative is not symmetric with a false positive.** Missed laundering is a
-  regulatory event; a false positive costs reviewer minutes. Tune the agent to over-gather.
+- exhaustive table-driven coverage of every decision row;
+- model failures cannot remove rule alerts;
+- degraded scores cannot create model-only alerts;
+- priority can increase but not decrease;
+- repeated inputs do not create duplicate alerts;
+- decision replay with the same config produces byte-equivalent structured output.
 
 ---
 
-## 5. Layer 4 — Model-paired: drift and explanation
+## 9. Layer 5 — alert and case store
 
-Pairs with §3. Wraps the model, does not modify it. This layer exists because §1.2 says
-0.617 overall F1 on *in-distribution synthetic data* — the production number will be worse,
-and you need to see it degrade rather than infer it later.
+The case store is the boundary between deterministic detection and agentic investigation.
 
-- **Explanation.** Per flagged edge, attribute the score: which edge features and which
-  neighborhood edges moved it (GNNExplainer, or an ablation of the six features). Feeds the
-  agent's evidence package, so the narrative can say *why* the model scored it high.
-- **Calibration.** The 6.275× minority class weight used in training deliberately distorts
-  the output distribution; `p_laundering` is **not** a probability. Fit a calibration map
-  on a held-out split before any threshold in §3.2 is interpreted as a rate.
-- **Drift.** Track the six edge-feature distributions and the score distribution against the
-  training-window reference (that is a second reason to persist `mu`/`sd`). Alert on
-  population shift *before* performance visibly degrades — in AML, ground-truth labels
-  arrive months late, so the score distribution is the only fast signal you have.
-- **Per-typology monitoring.** BIPARTITE (0.767) and STACK (0.777) are the weakest patterns.
-  Track them separately; a drop there is invisible in the overall number.
+### Input
 
----
+Persisted `AlertDecision`, referenced rule hits, model scores, model health, and configuration
+versions.
 
-## 6. Layer 5 — Agent-paired: the AMLworld OOD harness
+### Output
 
-Pairs with §4. The point is to answer one question honestly: **does the system hold up on a
-distribution it was not trained on?** The model saw HI-Small only.
+An immutable alert-event stream plus a current `Alert` projection. Events include creation,
+priority increase, investigation start, material evidence update, human disposition, and closure.
 
-### 6.1 The axes
+### Required behavior
 
-AMLworld ships `{HI, LI}` × `{Small, Medium, Large}`. Trained on HI-Small.
+- preserve all versions of evidence and configs;
+- expose a work queue ordered by priority and creation time;
+- lease alerts to one investigator with expiry rather than relying on an in-memory lock;
+- never delete an alert because a later run scores it lower;
+- make every alert reconstructible without the agent transcript.
 
-| Probe | Setup | Question |
-|---|---|---|
-| In-distribution | HI-Small test split | Reproduces 0.617 / 0.767? Sanity check. |
-| Rate shift | **LI**-Small | Does a lower laundering base rate wreck precision? |
-| Scale shift | HI-Medium / HI-Large | Do degree features and message passing survive a denser graph? |
-| Compound | LI-Large | Both at once. The pessimistic bound. |
-| Novel typology | Hold out one pattern (e.g. STACK) from training, test on it | Does the system catch a typology it has never seen? |
+### Exit tests
 
-The novel-typology holdout is the one that matters. Real laundering is not drawn from the
-eight templates AMLworld injects, so a model that only interpolates within them will fail
-in exactly the way that is expensive.
-
-### 6.2 What to measure
-
-Not just the model — **the whole stack**, since that is what would deploy:
-
-- Model alone: overall F1, per-pattern F1, worst-pattern F1, calibration error.
-- Rules alone: precision/recall per rule. The OOD baseline the model must beat.
-- Fused (§3.3): alert precision, recall, alert volume per 1k transactions.
-- Agent: on a labeled subset, does the assembled package name the correct typology? Are
-  its citations real (do the cited tool calls exist in the trace, and do they say what the
-  narrative claims)?
-
-### 6.3 The honest caveats, restated
-
-These are inherited from `ml_rnd/README.md` and must not be dropped in a proposal:
-
-1. AMLworld is **synthetic**, patterns injected as clean templates. A worst-pattern gain may
-   reflect the generator, not laundering. (cf. the AMLgentex critique, arXiv:2506.13989.)
-2. Model selection used pattern labels on validation. A deployment-ready version needs a
-   **label-free** selection criterion — you will not have typology labels in production.
-3. The pattern-file parser is heuristic and falls back to a coarse clean-vs-laundering
-   grouping if it fails to tag. Check the tagged-edge count before trusting per-pattern
-   numbers.
-4. Sim-to-real is **not measured by any of this.** OOD across AMLworld splits is a lower
-   bound on the real gap, not an estimate of it.
+Concurrent workers cannot claim the same alert; event replay reconstructs the current projection;
+and referenced evidence remains available after model/config upgrades.
 
 ---
 
-## 7. Base template proposal
+## 10. Layer 6 — read-only agent tools
 
-### 7.1 Repository layout
+Tools are deterministic data-access adapters with structured responses and provenance. They do not
+run arbitrary SQL and do not mutate compliance state.
 
+Initial tools:
+
+```text
+get_alert(alert_id)
+get_transaction(txn_id)
+get_account(account_id)
+get_account_history(account_id, start, end, as_of)
+get_neighborhood(account_id, hops, start, end, as_of)
+get_rule_hits(entity_id, start, end)
+get_model_scores(txn_ids, graph_window_id)
+get_model_explanation(txn_id, graph_window_id)
+check_watchlists(entity_id, watchlist_version)
+get_prior_alerts(entity_id, as_of)
 ```
+
+Every response includes `tool_call_id`, query parameters, source record IDs, data version, and
+retrieval time. Large responses are paginated and bounded.
+
+### Authorization boundary
+
+There is no agent tool for filing a report, freezing an account, closing an alert, changing a
+priority, changing thresholds, retraining a model, or modifying source data.
+
+### Exit tests
+
+- point-in-time and authorization tests;
+- parameter and pagination bounds;
+- provenance completeness;
+- prompt-injection strings stored in transaction text are returned as untrusted data rather than
+  instructions;
+- tool results are stable for a fixed data snapshot.
+
+---
+
+## 11. Layer 7 — agentic investigation
+
+### Trigger and input
+
+The agent receives an `Alert` plus references to its persisted evidence. It never receives an
+unbounded database connection and never invokes the GNN.
+
+### Loop
+
+1. **Gather:** retrieve the alert, rule hits, model score, account history, and neighborhood.
+2. **Hypothesize:** name candidate typologies supported by observed evidence.
+3. **Test:** use tools to confirm or reject each hypothesis.
+4. **Challenge:** actively retrieve contradictory evidence and prior cleared alerts.
+5. **Assemble:** create a cited `EvidencePackage`.
+6. **Hand off:** persist the package and complete tool trace for a human reviewer.
+
+### Bounds
+
+Configure maximum tool calls, neighborhood size, returned transactions, wall-clock time, and model
+tokens. On exhaustion, save an incomplete package; never silently abandon the alert.
+
+### Output
+
+`EvidencePackage` and an append-only trace containing prompt version, model version, every tool
+request/response, and completion state.
+
+### Non-negotiables
+
+- every factual sentence has a tool citation and source record IDs;
+- model attribution is labeled as attribution, not fact;
+- the agent may recommend closure but cannot close;
+- the agent cannot lower alert priority;
+- uncertainty and missing context appear explicitly;
+- the agent never determines guilt or files a report.
+
+### Exit tests
+
+Use a fixed labeled scenario suite containing true positives, false positives, insufficient-data
+cases, conflicting evidence, tool failures, and prompt injection. Grade citation correctness,
+evidence coverage, unsupported-claim count, tool efficiency, and correct incomplete handoff.
+
+---
+
+## 12. Layer 8 — human review boundary
+
+The application presents the alert, rule evidence, model context, agent findings, contradictory
+evidence, and complete provenance. A human records disposition and rationale.
+
+Human-only actions include escalation, closure, external reporting, and account restriction. These
+actions are outside the research system unless a later mock interface is explicitly implemented.
+
+Disposition records must retain reviewer ID, timestamp, decision, reason codes, free-text notes,
+and the exact alert/evidence versions reviewed.
+
+---
+
+## 13. Layer 9 — feedback, evaluation, and OOD harness
+
+Human outcomes are delayed labels, not immediate ground truth. They are stored separately from
+runtime features and are never fed automatically into the active model.
+
+### Evaluation units
+
+- model alone;
+- rules alone and per rule;
+- fused alert stream;
+- agent evidence package;
+- end-to-end reviewer queue.
+
+### Metrics
+
+Model:
+
+- average precision;
+- precision and recall at fixed alert capacity;
+- alerts per 1,000 transactions;
+- calibration error and Brier score;
+- per-pattern recall when parser coverage is valid.
+
+Rules and fusion:
+
+- precision/recall by rule and alert reason;
+- alert volume, duplication, and priority changes;
+- rule/model agreement and disagreement.
+
+Agent:
+
+- citation correctness;
+- supported versus unsupported factual claims;
+- correct typology on labeled synthetic cases;
+- incomplete-investigation rate;
+- tool calls, latency, and cost.
+
+### AMLworld OOD matrix
+
+Train only on HI-Small, then evaluate without refitting preprocessing on:
+
+| Probe | Dataset |
+|---|---|
+| In-distribution replay | HI-Small future test period |
+| Rate shift | LI-Small |
+| Scale shift | HI-Medium and HI-Large |
+| Compound shift | LI-Large |
+| Novel typology | retrained experiment holding one typology out of training |
+
+Synthetic OOD evaluation does not estimate the real-bank performance gap. Generated data remains
+synthetic even when it uses new seeds and configurations.
+
+---
+
+## 14. Repository target
+
+```text
 AML_system/
 ├── DEVELOPMENT.md
-├── aml/
-│   ├── model.py           # GINEdgeClassifier, copied verbatim from notebook cell 12
-│   ├── features.py        # graph build; the ONE definition of the 6 edge + 2 node features
-│   ├── preprocessor.py    # loads/saves erm_preprocessor.json (mu, sd, fmt_codes)
-│   ├── inference.py       # batch scoring job -> scores table
-│   ├── rules/             # one module per rule, pure functions, config-driven thresholds
-│   ├── fusion.py          # §3.3 decision table
-│   ├── agent/
-│   │   ├── tools.py       # read-only tools of §4.2
-│   │   ├── loop.py        # gather -> hypothesize -> test -> assemble -> hand off
-│   │   └── trace.py       # full audit log
-│   └── eval/
-│       ├── ood.py         # §6 harness across HI/LI × Small/Medium/Large
-│       └── drift.py       # §5 monitors
 ├── artifacts/
-│   ├── best_erm_seed0.pt
-│   └── erm_preprocessor.json      # ← must be produced; see §1.4
+│   └── causal_erm_v1/                 # extracted, checksum-verified Kaggle bundle
 ├── config/
-│   ├── rules.yaml         # thresholds, versioned
-│   └── thresholds.yaml    # τ_low, τ_high
-└── ml_rnd/                # research notebooks, frozen
+│   ├── rules.yaml
+│   ├── fusion.yaml
+│   ├── agent.yaml
+│   └── drift.yaml
+├── aml/
+│   ├── contracts.py
+│   ├── ingestion/
+│   │   ├── schema.py
+│   │   ├── amlworld.py
+│   │   └── service.py
+│   ├── context/
+│   │   ├── repository.py
+│   │   └── neighborhoods.py
+│   ├── rules/
+│   │   ├── base.py
+│   │   ├── registry.py
+│   │   └── r01_structuring.py ... r10_watchlist.py
+│   ├── model/
+│   │   ├── artifacts.py
+│   │   ├── graph.py
+│   │   ├── scorer.py
+│   │   ├── calibration.py
+│   │   ├── drift.py
+│   │   └── explanation.py
+│   ├── fusion/
+│   │   ├── policy.py
+│   │   └── service.py
+│   ├── alerts/
+│   │   ├── repository.py
+│   │   └── service.py
+│   ├── agent/
+│   │   ├── tools.py
+│   │   ├── investigator.py
+│   │   ├── prompts.py
+│   │   └── trace.py
+│   └── evaluation/
+│       ├── replay.py
+│       ├── ood.py
+│       └── agent_suite.py
+├── tests/
+│   ├── fixtures/
+│   ├── unit/
+│   ├── integration/
+│   └── replay/
+└── ml_rnd/                            # research notebooks and original outputs
 ```
 
-`features.py` is the single most important file: the notebook's feature construction is the
-model's contract, and any drift between training and serving code is a silent failure.
-Training and serving must import the same function.
+Research notebook code is not imported directly by runtime modules. The trained bundle may export
+reference source, but runtime code receives its own tests and must reproduce the exported scorer.
 
-### 7.2 Data flow
+---
 
+## 15. Exact build sequence and gates
+
+### Phase 0 — train and accept the model artifact
+
+1. Run the new notebook on Kaggle with `SMOKE_TEST=True`.
+2. Inspect split counts, snapshot counts, positive counts, pattern coverage, and GPU footprint.
+3. Run a full seed-0 commit with `SMOKE_TEST=False`.
+4. Download and verify the complete ZIP.
+5. Record test and OOD limitations without promoting test results into configuration.
+
+**Gate:** checksums pass; manifest says `smoke_test=false`; inference source, preprocessor,
+checkpoint, calibration, thresholds, metrics, and predictions exist.
+
+### Phase 1 — contracts, ingestion, and context
+
+Implement Sections 2–4 with persistence and point-in-time tests.
+
+**Gate:** future-data leakage tests, idempotent ingestion, and context golden fixtures pass.
+
+### Phase 2 — rule engine
+
+Implement the rule interface, registry, versioned configuration, execution audit, and R-01 through
+R-10 one at a time.
+
+**Gate:** every rule passes boundary/golden fixtures and can run with the model disabled.
+
+### Phase 3 — model artifact loader and batch scorer
+
+Implement checksum verification, preprocessing, causal graph construction, scoring, calibration,
+banding, and score persistence. Replay at least one Kaggle evaluation window.
+
+**Gate:** runtime scores reproduce exported notebook scores within tolerance; cutoff leakage and
+coverage tests pass.
+
+### Phase 4 — model assurance
+
+Implement model health, reference-distribution monitoring, failure gating, and on-demand
+explanation.
+
+**Gate:** healthy/degraded/blocked fixtures produce the exact permitted fusion behavior.
+
+### Phase 5 — deterministic fusion and alerts
+
+Implement the decision table, alert idempotency, event stream, work queue, and priority escalation.
+
+**Gate:** exhaustive fusion tests and concurrent alert-claim tests pass.
+
+### Phase 6 — agent tools
+
+Implement read-only tools over stable repositories. Add provenance, pagination, bounds, and
+authorization tests before connecting an LLM.
+
+**Gate:** tools pass point-in-time, provenance, injection, and access-control suites.
+
+### Phase 7 — investigation agent
+
+Implement the bounded gather/hypothesize/test/challenge/assemble loop and structured output.
+
+**Gate:** fixed scenario suite has zero unsupported factual claims in accepted packages and every
+claim resolves to the cited source records.
+
+### Phase 8 — integrated replay
+
+Replay an unseen chronological AMLworld period end to end:
+
+```text
+ingest -> rules + daily model -> assurance -> fusion -> alerts -> agent -> mock human disposition
 ```
-transactions
-   ├──> rules (per-txn, sync)            ──┐
-   └──> graph build ──> ERM batch scoring ─┴──> fusion (§3.3) ──> alert
-                                 │                                  │
-                              drift/calib (§5)                   agent (§4)
-                                                                    │
-                                                              evidence package
-                                                                    │
-                                                              human reviewer
-```
 
-### 7.3 Build order
+**Gate:** every final case is reconstructible from stored versions and traces; rules continue under
+model failure; the agent continues to hand off incomplete work under tool failure.
 
-Each step is verifiable before the next begins.
+### Phase 9 — OOD and three-seed evaluation
 
-1. **Recover the preprocessor.** Re-run notebook cells 8–10 on `HI-Small_Trans.csv`, dump
-   `mu`, `sd`, `fmt_codes` to `artifacts/erm_preprocessor.json`. *Nothing works before this.*
-2. **Extract `model.py` + `features.py`** from the notebook. Reproduce the reported test
-   numbers (0.6166 overall / 0.7667 worst) from `best_erm_seed0.pt` **outside** the
-   notebook. This is the gate: if you cannot reproduce them, the port is wrong, and every
-   number after this point is fiction.
-3. **Batch inference job** (§3.1) writing a scores table.
-4. **Rules layer** (§2) + its own tests. It must stand alone with the model switched off.
-5. **Fusion + thresholds** (§3.2–3.3), calibrated on validation, not guessed.
-6. **Agent tools** (§4.2), read-only, each independently tested.
-7. **Agent loop** (§4.3) with tracing and bounds from the start, not retrofitted.
-8. **OOD harness** (§6) — run it *before* claiming the system works, not after.
-9. **Drift + calibration** (§5).
+Run seeds 0, 1, and 2, then the AMLworld OOD matrix and novel-typology experiment. Publish means,
+variation, alert volume, and limitations.
 
-### 7.4 Scope
+**Gate:** no real-world effectiveness claim is made from synthetic results.
 
-This is a research and portfolio system on synthetic data, not a production compliance
-system. It produces evidence packages for human review. It does not file reports, does not
-freeze accounts, and does not make a determination about any person.
+---
+
+## 16. Cross-layer operational invariants
+
+These apply everywhere:
+
+1. All timestamps are UTC and every historical query is point-in-time bounded.
+2. Every persisted decision includes data, code/config, and model versions.
+3. Every externally retried operation is idempotent.
+4. Labels and future outcomes cannot enter runtime feature queries.
+5. A broken or drifting model cannot disable deterministic rules.
+6. Model-only alerts require healthy model status.
+7. The agent reads persisted evidence; it does not create detection signals.
+8. The agent cannot mutate alert priority, disposition, reports, accounts, rules, or models.
+9. Every factual agent claim resolves to a tool call and source records.
+10. Test and OOD data never determine trained weights or active preprocessing.
+11. Unknown and missing are explicit states; neither is silently converted to clean or no-match.
+12. The entire alert and investigation must be replayable months later from stored artifacts.
